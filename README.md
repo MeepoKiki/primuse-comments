@@ -4,7 +4,25 @@
 
 ## 部署
 
-在群晖 Container Manager 的「项目」中导入下方的 `compose.yaml` 并启动，或在装有 Docker Compose 的服务器上运行以下命令。只需这一个文件，Docker 会按处理器自动选择 AMD64 或 ARM64 镜像。
+在群晖 Container Manager 中新建「项目」，将下方配置粘贴到 YAML 编辑器后启动。也可以把它保存为 `compose.yaml`，在同一目录运行 `docker compose up -d`。Docker 会自动选择 AMD64 或 ARM64 镜像。
+
+```yaml
+services:
+  netease:
+    image: moefurina/ncm-api:4.41.1@sha256:2fcf4dc49313109a91f6cec99c6b36ebd17e8f1fdc89686121dfd14525937896
+    restart: unless-stopped
+    environment:
+      ENABLE_GENERAL_UNBLOCK: "false"
+  comments:
+    image: ghcr.io/meepokiki/primuse-comments:1.1.0
+    restart: unless-stopped
+    depends_on:
+      - netease
+    ports:
+      - "127.0.0.1:${PRIMUSE_PORT:-18763}:8080"
+```
+
+在新建的空目录中，也可以用以下命令下载同一份配置并启动：
 
 ```sh
 curl -fL -o compose.yaml https://github.com/MeepoKiki/primuse-comments/releases/download/v1.1.0/compose.yaml
@@ -57,3 +75,7 @@ QQ 的歌曲搜索和按 ID 读取评论是两个独立的接口。若搜索暂�
 在源码目录执行 `python -m pip install --require-hashes -r requirements.txt`，然后执行 `python -m unittest discover -s tests -v`。测试通过本地 HTTP 入口查询 19 组历史歌曲及版本，使用固定平台元数据和模拟评论，覆盖热门、最新、翻页、错误歌手、场次冲突、空结果恢复及双来源回退。
 
 GitHub Actions 在原生 AMD64 和 ARM64 机器上运行同一套测试。发布版本时，流程将通过测试的两个镜像合并到同一个版本标签，再在两种架构上以匿名身份使用单份 Compose 试装。两边均通过后发布 GitHub Release。[版本记录](CHANGELOG.md)
+
+## 开源许可证
+
+本项目采用 [MIT 许可证](LICENSE)。允许商用、修改和再分发，在软件副本或实质性部分中须保留版权和许可声明。
