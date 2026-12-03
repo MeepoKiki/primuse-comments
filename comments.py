@@ -1,0 +1,637 @@
+import json
+import re
+import unicodedata
+from collections import OrderedDict
+from opencc import OpenCC
+from functools import lru_cache
+from html import unescape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import RLock
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+def api(path, **params):
+    with urlopen('http://netease:3000/' + path + '?' + urlencode(params), timeout=12) as response:
+        data = json.load(response)
+    if data.get('code') != 200:
+        raise OSError('Upstream error')
+    return data
+
+CC = OpenCC('t2s')
+CC.convert('繁體')  # Load dictionaries before the HTTP server starts its threads.
+
+
+def positive_lru_cache(maxsize=2048, is_cacheable=bool):
+    """Thread-safe bounded LRU cache that never poisons cache with empty/failed lookups."""
+    def decorator(fn):
+        store = OrderedDict()
+        lock = RLock()
+        def wrapper(*args):
+            with lock:
+                if args in store:
+                    store.move_to_end(args)
+                    return store[args]
+            result, ok = fn(*args)
+            if ok and is_cacheable(result):
+                with lock:
+                    store[args] = result
+                    store.move_to_end(args)
+                    while len(store) > maxsize:
+                        store.popitem(last=False)
+            return result
+        wrapper.cache_clear = lambda: store.clear()
+        wrapper.cache_size = lambda: len(store)
+        return wrapper
+    return decorator
+
+
+@lru_cache(maxsize=8192)
+def simplified(text):
+    return CC.convert(unicodedata.normalize('NFKC', unescape(text)))
+
+
+@lru_cache(maxsize=8192)
+def norm(text):
+    return ''.join(c for c in simplified(text).casefold() if c.isalnum())
+
+
+# Verified official artist rebrands/credits not cross-linked by upstream artist directories.
+ARTIST_CANONICAL_NAMES = {
+    norm('A-Mei Chang'): '张惠妹',
+    norm('(G)I-DLE'): 'i-dle',
+    norm('KANGTA'): '安七炫',
+}
+
+DISQUALIFIED_ARTIST_RE = re.compile(
+    r'(?:成员|\bof\s+|翻唱|\bcover\b|粉丝|家的|伴奏|karaoke|tribute|模仿|致敬)', re.I
+)
+VERSION_TAG_RE = re.compile(
+    r'\b(?:live|remix|mix|edit|version|ver\.?|instrumental|inst\.?|karaoke|cover|demo\d*|acoustic|remaster(?:ed)?|bonus\s*track)\b'
+    r'|(?:伴奏|现场|演唱会|音乐会|翻唱|混音|纯音乐|卡拉ok)',
+    re.I,
+)
+
+
+def canonical_artist(name):
+    return ARTIST_CANONICAL_NAMES.get(norm(name), name)
+
+
+def qq_search(query, kind, limit):
+    return qq_request('https://c.y.qq.com/soso/fcgi-bin/client_search_cp', {
+        'w': query, 'n': limit, 'p': 1, 't': kind, 'format': 'json', 'platform': 'yqq.json',
+    })['data']
+
+
+def script_classes(text):
+    out = set()
+    for c in text:
+        if not c.isalpha():
+            continue
+        cp = ord(c)
+        if 0x3400 <= cp <= 0x9FFF or 0xF900 <= cp <= 0xFAFF:
+            out.add('CJK')
+        elif 0x3040 <= cp <= 0x30FF:
+            out.add('KANA')
+        elif 0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF:
+            out.add('HANGUL')
+        else:
+            out.add(unicodedata.name(c, '').split(' ', 1)[0] or 'OTHER')
+    return out
+
+
+def bilingual_names(display):
+    s = simplified(display).strip()
+    parts = [s]
+    match = re.fullmatch(r'\s*(.+?)\s*\(([^()]+)\)\s*', s)
+    if match:
+        local, alternate = match.groups()
+        if not DISQUALIFIED_ARTIST_RE.search(local) and not DISQUALIFIED_ARTIST_RE.search(alternate):
+            sc_l, sc_r = script_classes(local), script_classes(alternate)
+            # Treat a bracketed cross-script credit as an alias, not an arbitrary suffix.
+            if sc_l and sc_r and sc_l != sc_r:
+                parts.extend((local, alternate))
+    out = {norm(part) for part in parts if norm(part)}
+    for part in list(out):
+        if part in ARTIST_CANONICAL_NAMES:
+            out.add(norm(ARTIST_CANONICAL_NAMES[part]))
+    for raw_k, canon_v in ARTIST_CANONICAL_NAMES.items():
+        if norm(canon_v) in out:
+            out.add(raw_k)
+    return out
+
+
+def catalog_artist_names(row):
+    display = simplified(row['name']).strip()
+    if not display or DISQUALIFIED_ARTIST_RE.search(display):
+        return set()
+    listed = [*(row.get('alias') or []), *(row.get('transNames') or [])]
+    aliases = set()
+    for n in listed:
+        if n and not DISQUALIFIED_ARTIST_RE.search(simplified(n)):
+            aliases.update(bilingual_names(n))
+    names = {*bilingual_names(display), *aliases}
+    # Split a space-separated bilingual credit only when the catalog confirms its Latin half (e.g. '艾薇 Ivy').
+    for match in re.finditer(r'\s+', display):
+        left, right = display[:match.start()], display[match.end():]
+        for local, foreign in ((left, right), (right, left)):
+            if (re.fullmatch(r'[\u3400-\u9fff]+', local) and norm(foreign) in aliases
+                    and any(c.isalpha() for c in foreign)
+                    and all('LATIN' in unicodedata.name(c, '') for c in foreign if c.isalpha())):
+                names.add(norm(local))
+    # Split concatenated LatinPrefix+CJKSuffix only when official alias[] confirms the prefix (e.g. 'G.E.M.邓紫棋').
+    m_concat = re.fullmatch(r"([A-Za-z][A-Za-z0-9 .'\-&]*?)\s*([\u3400-\u9fff]{2,10})", display)
+    if m_concat:
+        foreign, local = m_concat.groups()
+        if norm(foreign) in aliases or norm(local) in aliases:
+            names.add(norm(local))
+            names.add(norm(foreign))
+    return names
+
+
+@positive_lru_cache(maxsize=2048, is_cacheable=bool)
+def artist_aliases(name):
+    requested = norm(name)
+    if not requested:
+        return frozenset(), False
+    base = set(bilingual_names(name))
+    aliases = set(base)
+    had_err = False
+    saw_rows = False
+    try:
+        q_list = qq_search(name, 9, 10).get('singer', {}).get('list', [])
+        if q_list:
+            saw_rows = True
+        for row in q_list:
+            sname = row.get('singerName', '')
+            if DISQUALIFIED_ARTIST_RE.search(simplified(sname)):
+                continue
+            names = bilingual_names(sname)
+            if aliases & names:
+                aliases.update(names)
+    except (OSError, KeyError, ValueError):
+        had_err = True
+    if len(aliases) <= len(base):
+        try:
+            artists = api('cloudsearch', keywords=name, type=100, limit=10).get('result', {}).get('artists', [])
+            if artists:
+                saw_rows = True
+            for row in artists:
+                names = catalog_artist_names(row)
+                if aliases & names:
+                    aliases.update(names)
+        except (OSError, KeyError, ValueError):
+            had_err = True
+    # Cache if we positively discovered new aliases, OR both directory lookups completed cleanly with rows.
+    cache_ok = (len(aliases) > len(base)) or (not had_err and saw_rows)
+    return frozenset(aliases), cache_ok
+
+
+def single_artist_matches(part, credit_names):
+    if not part or not part.strip():
+        return False
+    if bilingual_names(part) & credit_names:
+        return True
+    if norm(canonical_artist(part)) in {norm(canonical_artist(n)) for n in credit_names}:
+        return True
+    return bool(credit_names.intersection(artist_aliases(part)))
+
+
+def artist_matches(artist, credits):
+    if not artist:
+        return True
+    # Reject fan/karaoke/tribute uploader credits unless requested explicitly.
+    req_s = simplified(artist)
+    for c in credits:
+        cs = simplified(c)
+        if re.search(r'(?:家的|粉丝|karaoke|tribute|模仿|致敬)', cs, re.I) and not re.search(
+            r'(?:家的|粉丝|karaoke|tribute|模仿|致敬)', req_s, re.I
+        ):
+            return False
+    requested = norm(artist)
+    expanded_credits = []
+    for c in credits:
+        expanded_credits.extend(p for p in re.split(r'\s*[;/；、]\s*', c) if p.strip())
+    names = set().union(*(bilingual_names(n) for n in (expanded_credits or credits)))
+    if bilingual_names(artist) & names or requested == ''.join(norm(n) for n in credits):
+        return True
+    if single_artist_matches(artist, names):
+        return True
+    # Navidrome multi-artist bullet ('•'): require every listed artist to match candidate credits.
+    bullet_parts = [p.strip() for p in re.split(r'\s*[•·・]\s*', artist) if p.strip()]
+    if len(bullet_parts) > 1:
+        return all(single_artist_matches(p, names) for p in bullet_parts)
+    # Preserve legacy collaboration behavior for explicit feat./&/comma credits.
+    parts = re.split(r'\s*(?:[、,，;/；&＆]|\s+(?:feat\.?|ft\.?)\s+)\s*', artist, flags=re.I)
+    return len(parts) > 1 and any(norm(p) in names for p in parts if p.strip())
+
+
+def base_edition_album_matches(album, cand_album):
+    if not album or not cand_album:
+        return False
+    if album_matches(album, cand_album):
+        return True
+    def strip_ed(a):
+        s = simplified(a).strip()
+        s = re.sub(
+            r'\s*[\(\[]\s*(?:deluxe(?:\s+edition|\s+version)?|special\s+edition|expanded\s+edition|explicit)\s*[\)\]]\s*$',
+            '',
+            s,
+            flags=re.I,
+        )
+        return norm(s)
+    b1, b2 = strip_ed(album), strip_ed(cand_album)
+    return bool(b1 and b2 and b1 == b2)
+
+
+def album_matches(album, cand_album):
+    if not album or not cand_album:
+        return False
+    def clean_al(a):
+        s = simplified(a).strip()
+        s = re.sub(r'\s*(?:-\s*(?:EP|Single)|[\(\[](?:Explicit)[\)\]])\s*$', '', s, flags=re.I)
+        return s.strip()
+    ia, ca = clean_al(album), clean_al(cand_album)
+    nia, nca = norm(ia), norm(ca)
+    if not nia or not nca:
+        return False
+    if nia == nca:
+        return True
+    for whole, target in ((ca, nia), (ia, nca)):
+        m = re.fullmatch(r'\s*(.+?)\s*\(([^()]+)\)\s*', whole)
+        if m and not VERSION_TAG_RE.search(m[2]) and target in (norm(m[1]), norm(m[2])):
+            return True
+    return False
+
+
+LIVE_TAG = re.compile(r'(?:\blive\b|现场|演唱会|音乐会|unplugged|concert|影音纪录|巡回)', re.I)
+
+
+def live_release_matches(title, album, cand_album, duration, cand_duration):
+    if not (album and cand_album and duration and cand_duration):
+        return True
+    if not LIVE_TAG.search(simplified(title) + ' ' + simplified(album)):
+        return True
+    if base_edition_album_matches(album, cand_album):
+        return True
+    # An explicitly different event and different running time contradict the requested recording.
+    return not LIVE_TAG.search(simplified(cand_album)) or abs(cand_duration - duration) <= 3
+
+
+def version_compatible(req_title, req_album, cand_title, cand_album, cand_aliases=()):
+    rt, ral = simplified(req_title), simplified(req_album)
+    ct, cal = simplified(cand_title), simplified(cand_album)
+    cextra = ' '.join(simplified(a) for a in cand_aliases if a)
+
+    req_inst = bool(re.search(r'(?:伴奏|\binstrumental\b|\binst\.?\b|karaoke|off\s*vocal|卡拉ok)', rt, re.I))
+    cand_inst = bool(re.search(r'(?:伴奏|\binstrumental\b|\binst\.?\b|karaoke|off\s*vocal|卡拉ok)', ct, re.I))
+    if req_inst != cand_inst:
+        return False
+
+    req_live = bool(LIVE_TAG.search(rt + ' ' + ral))
+    cand_live = bool(LIVE_TAG.search(ct + ' ' + cal))
+    if req_live != cand_live:
+        return False
+
+    req_cover = bool(re.search(r'(?:翻唱|\bcover\b)', rt + ' ' + ral, re.I))
+    cand_cover = bool(re.search(r'(?:翻唱|\bcover\b|原唱[:：])', ct + ' ' + cal + ' ' + cextra, re.I))
+    if req_cover != cand_cover:
+        return False
+    return True
+
+
+@lru_cache(maxsize=2048)
+def soundtrack_credit(title):
+    return re.fullmatch(r'(.+?)\s*\(\s*((?:电影|电视剧|剧集|动画)\s*《[^《》()]+》\s*(?:主题曲|片头曲|片尾曲|插曲))\s*\)', simplified(title))
+
+
+def soundtrack_match(title, song_name, aliases, album_match, distance, duration):
+    credit = soundtrack_credit(title)
+    if not credit:
+        return False
+    base, description = credit.groups()
+    named = simplified(song_name)
+    if norm(named) == norm(base):
+        return album_match and duration > 0 and distance <= 3 or any(norm(a) == norm(description) for a in aliases)
+    translated = re.fullmatch(r"(.+?)\s*\(([A-Za-z][A-Za-z '\-]+)\)", named)
+    if not translated or norm(translated[1]) != norm(base):
+        return False
+    if VERSION_TAG_RE.search(translated[2]):
+        return False
+    return any(norm(a) == norm(description) for a in aliases)
+
+
+def bilingual_title_match(title, song_name, album_match, distance, duration):
+    if not (album_match and duration > 0 and distance <= 3):
+        return False
+    rt, ct = simplified(title).strip(), simplified(song_name).strip()
+    rn, cn = norm(rt), norm(ct)
+    if not rn or not cn:
+        return False
+    for whole, target in ((ct, rn), (rt, cn)):
+        m = re.fullmatch(r'\s*(.+?)\s*\(([^()]+)\)\s*', whole)
+        if not m:
+            continue
+        left, right = m.groups()
+        if VERSION_TAG_RE.search(left) or VERSION_TAG_RE.search(right):
+            continue
+        if re.search(r'(?:电影|电视剧|剧集|动画|主题曲|片头曲|片尾曲|插曲|feat\.?|ft\.?)', right, re.I):
+            continue
+        sc_l, sc_r = script_classes(left), script_classes(right)
+        if sc_l and sc_r and sc_l != sc_r and target in (norm(left), norm(right)):
+            return True
+    return False
+
+
+def live_album_title_match(title, req_album, song_name, album_match, distance, duration):
+    if not (album_match and duration > 0 and distance <= 3):
+        return False
+    if not re.search(r'(?:\blive\b|现场|演唱会|音乐会|影音纪录|巡回)', simplified(req_album), re.I):
+        return False
+    m = re.fullmatch(r'\s*(.+?)\s*\(([^()]+)\)\s*', simplified(song_name))
+    if not m:
+        return False
+    return norm(m[1]) == norm(title) and bool(re.search(r'(?:\blive\b|现场|演唱会|anniversary)', m[2], re.I))
+
+
+def search_queries(title, artist):
+    title_s = simplified(title).strip()
+    bullet_parts = [simplified(canonical_artist(p.strip())) for p in re.split(r'\s*[•·・]\s*', artist) if p.strip()]
+    artist_q = ' '.join(bullet_parts) if bullet_parts else simplified(canonical_artist(artist)).strip()
+    yielded = set()
+    def emit(q):
+        q = q.strip()
+        if q and q not in yielded:
+            yielded.add(q)
+            return q
+        return None
+
+    for candidate in (
+        ' '.join(filter(None, (title_s, artist_q))),
+        title_s if artist else '',
+    ):
+        out = emit(candidate)
+        if out:
+            yield out
+
+    if artist:
+        credit = soundtrack_credit(title_s)
+        if credit:
+            out = emit(credit[1].strip() + ' ' + artist_q)
+            if out:
+                yield out
+        m_bi = re.fullmatch(r'\s*(.+?)\s*\(([^()]+)\)\s*', title_s)
+        if m_bi and not VERSION_TAG_RE.search(m_bi[2]):
+            sc_l, sc_r = script_classes(m_bi[1]), script_classes(m_bi[2])
+            if sc_l and sc_r and sc_l != sc_r:
+                for half in (m_bi[2], m_bi[1]):
+                    out = emit(half.strip() + ' ' + artist_q)
+                    if out:
+                        yield out
+
+
+def ranked_ids(matches):
+    chosen = []
+    for score, song_id, safe_alternate in sorted(matches, key=lambda match: match[0], reverse=True):
+        if song_id not in chosen and (not chosen or safe_alternate):
+            chosen.append(song_id)
+        if len(chosen) == 2:
+            break
+    return tuple(chosen)
+
+
+@positive_lru_cache(maxsize=2048, is_cacheable=bool)
+def resolve_candidates(title, artist, album, duration):
+    candidates = []
+    compare_live_releases = bool(album and duration and LIVE_TAG.search(simplified(title) + ' ' + simplified(album)))
+    for query in search_queries(title, artist):
+        songs = api('cloudsearch', keywords=query, type=1, limit=40).get('result', {}).get('songs', [])
+        matches = []
+        for song in songs:
+            titles = [song['name'], *(song.get('alia') or []), *(song.get('tns') or [])]
+            cand_album = song.get('al', {}).get('name', '')
+            al_match = album_matches(album, cand_album)
+            cand_dur = song.get('dt', 0) / 1000.0
+            distance = abs(cand_dur - duration) if (duration and cand_dur) else 0
+            if duration and cand_dur and not al_match and distance > 15:
+                continue
+            if not version_compatible(title, album, song['name'], cand_album, song.get('alia') or ()):
+                continue
+            if not live_release_matches(title, album, cand_album, duration, cand_dur):
+                continue
+            exact = any(norm(title) == norm(t) for t in titles)
+            alt_ok = artist and (
+                soundtrack_match(title, song['name'], titles[1:], al_match, distance, duration)
+                or bilingual_title_match(title, song['name'], al_match, distance, duration)
+                or live_album_title_match(title, album, song['name'], al_match, distance, duration)
+            )
+            if not exact and not alt_ok:
+                continue
+            credits = [a['name'] for a in song.get('ar', [])]
+            if not artist_matches(artist, credits):
+                continue
+            ed_match = base_edition_album_matches(album, cand_album)
+            second_safe = bool(exact and ed_match and duration > 0 and cand_dur > 0 and distance <= 2)
+            same_live_recording = bool(compare_live_releases and ed_match and cand_dur and distance <= 3)
+            matches.append(((same_live_recording, exact, al_match, -distance), song['id'], second_safe))
+        candidates.extend(matches)
+        # A close title in the first search may be a different concert. Try the remaining
+        # existing queries before choosing it, unless the release and duration agree.
+        if matches and (not compare_live_releases or any(score[0] for score, _, _ in matches)):
+            break
+    result = ranked_ids(candidates)
+    return result, bool(result)
+
+
+def resolve(title, artist, album, duration):
+    cands = resolve_candidates(title, artist, album, duration)
+    return cands[0] if cands else None
+
+
+def qq_request(endpoint, params):
+    request = Request(endpoint + '?' + urlencode(params), headers={
+        'Referer': 'https://y.qq.com/', 'User-Agent': 'Mozilla/5.0',
+    })
+    with urlopen(request, timeout=6) as response:
+        try:
+            data = json.load(response)
+        except ValueError as exc:
+            raise OSError('Invalid QQ Music response') from exc
+    if data.get('code') != 0:
+        raise OSError('QQ Music unavailable')
+    return data
+
+
+@positive_lru_cache(maxsize=1024, is_cacheable=bool)
+def resolve_qq_candidates(title, artist, album, duration):
+    candidates = []
+    compare_live_releases = bool(album and duration and LIVE_TAG.search(simplified(title) + ' ' + simplified(album)))
+    for query in search_queries(title, artist):
+        songs = qq_search(query, 0, 30)['song']['list']
+        matches = []
+        for song in songs:
+            cand_album = song.get('albumname', '')
+            al_match = album_matches(album, cand_album)
+            cand_dur = song.get('interval', 0)
+            distance = abs(cand_dur - duration) if (duration and cand_dur) else 0
+            if duration and cand_dur and not al_match and distance > 15:
+                continue
+            if not version_compatible(title, album, song['songname'], cand_album):
+                continue
+            if not live_release_matches(title, album, cand_album, duration, cand_dur):
+                continue
+            exact = norm(song['songname']) == norm(title)
+            alt_ok = artist and (
+                soundtrack_match(title, song['songname'], [], al_match, distance, duration)
+                or bilingual_title_match(title, song['songname'], al_match, distance, duration)
+                or live_album_title_match(title, album, song['songname'], al_match, distance, duration)
+            )
+            if not exact and not alt_ok:
+                continue
+            if not artist_matches(artist, [s['name'] for s in song['singer']]):
+                continue
+            ed_match = base_edition_album_matches(album, cand_album)
+            second_safe = bool(exact and ed_match and duration > 0 and cand_dur > 0 and distance <= 2)
+            same_live_recording = bool(compare_live_releases and ed_match and cand_dur and distance <= 3)
+            matches.append(((same_live_recording, exact, al_match, -distance), song['songid'], second_safe))
+        candidates.extend(matches)
+        # A close title in the first search may be a different concert. Try the remaining
+        # existing queries before choosing it, unless the release and duration agree.
+        if matches and (not compare_live_releases or any(score[0] for score, _, _ in matches)):
+            break
+    result = ranked_ids(candidates)
+    return result, bool(result)
+
+
+def resolve_qq(title, artist, album, duration):
+    cands = resolve_qq_candidates(title, artist, album, duration)
+    return cands[0] if cands else None
+
+
+def qq_comments(song, sort, page, size, seq):
+    payload = {
+        'comm': {'ct': 24, 'cv': 0, 'format': 'json'},
+        'req': {
+            'module': 'music.globalComment.CommentRead',
+            'method': 'GetNewCommentList' if sort == 'latest' else 'GetHotCommentList',
+            'param': {'BizType': 1, 'BizId': str(song), 'HotType': 1, 'PicEnable': 1,
+                      'PageNum': page - 1, 'PageSize': size, 'LastCommentSeqNo': seq},
+        },
+    }
+    result = qq_request('https://u.y.qq.com/cgi-bin/musicu.fcg',
+                        {'data': json.dumps(payload, separators=(',', ':'))})['req']
+    if result['code'] != 0 or result['data'].get('SubCode', 0) != 0:
+        raise OSError('QQ Music comments unavailable')
+    data = result['data']
+    listing = data['CommentList']
+    rows = listing['Comments']
+    comments = [{
+        'commentId': 'qq-' + str(row['CmId']), 'content': row['Content'],
+        'user': {'nickname': row.get('Nick'), 'avatarUrl': row.get('Avatar')},
+        'time': row['PubTime'] * 1000, 'likedCount': row.get('PraiseNum', 0),
+    } for row in rows if row.get('Content', '').strip()]
+    has_more = bool(rows and listing['HasMore'])
+    return {'source': 'qq', 'songId': song, 'total': data.get('TotalCmNum', listing['Total']),
+            'comments': comments, 'hasMore': has_more,
+            'nextCursor': f'qq:{song}:{rows[-1]["SeqNo"]}' if has_more else ''}
+
+
+# The single has different release titles across regional catalogs.
+TRACK_TITLE_ALIASES = {
+    (norm(artist), norm(title)): '甲乙丙丁 (你我怎么两清)'
+    for artist in ('李佳薇', 'Jess Lee')
+    for title in ('甲乙丙丁 Strangers', 'Strangers 甲乙丙丁', '甲乙丙丁')
+}
+
+
+def netease_comments_page(song, sort, page, size, raw_cursor):
+    data = api('comment/new', type=0, id=song, pageNo=page, pageSize=size,
+               sortType=3 if sort == 'latest' else 2, cursor=raw_cursor or '0')['data']
+    comments = [c for c in (data.get('comments') or []) if str(c.get('content') or '').strip()]
+    has_more = bool(comments and data.get('hasMore', False))
+    raw_next = str(data.get('cursor') or '')
+    return {
+        'source': 'netease',
+        'songId': song,
+        'comments': comments,
+        'total': data.get('totalCount'),
+        'hasMore': has_more,
+        'nextCursor': f'ne:{song}:{raw_next}' if (has_more and raw_next) else '',
+    }
+
+
+def get_comments(track, sort, page, size, cursor):
+    title, artist, album, duration = track
+    title = TRACK_TITLE_ALIASES.get((norm(artist), norm(title)), title)
+    track = title, artist, album, duration
+
+    # Explicit source+songId cursor keeps pagination pinned to the exact page-1 track.
+    if cursor.startswith('ne:'):
+        parts = cursor.split(':', 2)
+        if len(parts) == 3 and parts[1].isdigit():
+            return netease_comments_page(int(parts[1]), sort, page, size, parts[2])
+    if cursor.startswith('qq:'):
+        rest = cursor[3:]
+        if ':' in rest:
+            sid_s, seq = rest.split(':', 1)
+            if sid_s.isdigit():
+                return qq_comments(int(sid_s), sort, page, size, seq)
+        song = resolve_qq(*track)
+        if song:
+            return qq_comments(song, sort, page, size, rest)
+        return {'comments': [], 'total': 0, 'hasMore': False}
+
+    for song in resolve_candidates(*track):
+        res = netease_comments_page(song, sort, page, size, cursor)
+        if res['comments'] or page > 1:
+            return res
+
+    qq_cands = resolve_qq_candidates(*track)
+    first_qq_empty = None
+    for song in qq_cands:
+        res = qq_comments(song, sort, page, size, '')
+        if res['comments'] or page > 1:
+            return res
+        if first_qq_empty is None:
+            first_qq_empty = res
+    if first_qq_empty is not None:
+        return first_qq_empty
+    return {'comments': [], 'total': 0, 'hasMore': False}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        url = urlsplit(self.path)
+        if url.path.rstrip('/') != '/primuse/comments':
+            return self.respond(404, {'error': 'Unknown endpoint'})
+        try:
+            if len(self.path) > 4096:
+                raise ValueError()
+            params = parse_qs(url.query, max_num_fields=16)
+            def field(key, default=''):
+                return params.get(key, [default])[0].strip()
+            title = field('title')
+            if not title:
+                return self.respond(400, {'error': 'Missing title'})
+            page = max(1, int(field('page', '1')))
+            size = min(100, max(1, int(field('limit', '20'))))
+            track = title, field('artist'), field('album'), int(field('duration', '0'))
+            self.respond(200, get_comments(track, field('sort'), page, size, field('cursor')))
+        except ValueError:
+            self.respond(400, {'error': 'Invalid parameters'})
+        except (OSError, KeyError):
+            self.respond(502, {'error': 'Music service unavailable'})
+
+    def respond(self, code, data):
+        body = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+if __name__ == '__main__':
+    ThreadingHTTPServer(('0.0.0.0', 8080), Handler).serve_forever()

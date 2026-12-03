@@ -1,0 +1,46 @@
+# Primuse Comments
+
+给 Primuse 提供网易云音乐和 QQ 音乐的热门评论、最新评论和翻页。适合在装有 Docker Compose 的 NAS 或服务器上自托管。Primuse 传入歌曲标签即可查询，本服务无需访问曲库数据库。
+
+## 部署
+
+从本项目的 Releases 下载并解压版本包，在包含 `compose.yaml` 的目录运行：
+
+```sh
+docker compose up -d --build
+```
+
+默认入口为 `http://127.0.0.1:18763/primuse/comments`。此地址仅限部署主机访问。要在手机上使用，请将自己的 HTTPS 域名反向代理到这个入口，并在 Primuse 的评论源中填写完整地址，例如 `https://music.example.com/primuse/comments`。若端口已占用，可在同一目录的 `.env` 中设置 `PRIMUSE_PORT=18764`，并相应调整代理目标。接口本身没有账号认证。
+
+## 验证
+
+在部署主机运行下面的命令。把 `hot` 换成 `latest` 即可检查最新排序。容器刚启动时，上游可能需要几秒钟就绪。
+
+```sh
+curl -G 'http://127.0.0.1:18763/primuse/comments' \
+  --data-urlencode 'title=坏的好人' \
+  --data-urlencode 'artist=A-Mei Chang' \
+  --data-urlencode 'sort=hot' --data-urlencode 'limit=5'
+```
+
+| 参数 | 用法 |
+| --- | --- |
+| `title` | 必填，曲库中的原始歌名 |
+| `artist`、`album` | 歌手署名、专辑名，建议保留原标签 |
+| `duration` | 可选，整数秒。区分录音室版、现场及不同场次时尤其有用 |
+| `sort` | `hot` 为热门，`latest` 为最新 |
+| `page`、`limit` | 页码从 1 开始，每页默认 20 条，可设为 1–100 |
+| `cursor` | 翻页时原样传回上一页的 `nextCursor`，同时增加 `page`；保持曲目信息与排序相同 |
+
+有正文时，响应的 `source` 为 `netease` 或 `qq`，`songId` 是对应平台的曲目 ID。评论文本在 `comments[].content`。有下一页时检查 `hasMore` 和 `nextCursor`。空数组表示本次没有取得可显示的评论；上游没有公开评论、标签缺失或无法确认录音均可能导致为空。上游请求异常可能返回 HTTP 502。
+
+## 第一版的匹配规则
+
+- 优先查网易云；首页没有匹配到评论时，继续查 QQ 音乐。
+- 用 OpenCC 统一简繁体，并识别部分中英文双语歌名、歌手目录别名和经过核对的艺名，例如 A-Mei Chang／张惠妹。
+- 对影视副标题、合唱署名、现场录音结合专辑、版本标记及可用时长筛选。标签不足时仍可能漏配或串版本。
+- 翻页游标携带平台和曲目 ID，避免第二页重新搜索到另一首歌。
+
+首次构建需要能访问 Docker Hub 和 PyPI；运行时需要能访问两家音乐平台。网易云适配服务和简繁转换库分别由上游独立维护。[网易云适配镜像](https://hub.docker.com/r/moefurina/ncm-api) · [OpenCC Python 依赖](https://pypi.org/project/opencc-python-reimplemented/0.1.7/)
+
+停止服务可在项目目录运行 `docker compose down`。
