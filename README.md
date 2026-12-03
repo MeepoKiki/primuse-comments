@@ -41,6 +41,8 @@ curl -G 'http://127.0.0.1:18763/primuse/comments' \
 - 对影视副标题、合唱署名、现场录音结合专辑、版本标记及可用时长筛选。标签不足时仍可能漏配或串版本。
 - 翻页游标携带平台和曲目 ID，避免第二页重新搜索到另一首歌。
 
+QQ 的歌曲搜索和按 ID 读取评论是两个独立的接口。若搜索暂时返回零个候选，新启动的服务可能查不到一首实际有评论的歌；已缓存成功匹配的实例仍有机会显示评论。空搜索不会写入歌曲匹配缓存，可以稍后重试。
+
 首次构建需要能访问 Docker Hub 和 PyPI；运行时需要能访问两家音乐平台。网易云适配服务和简繁转换库分别由上游独立维护。[网易云适配镜像](https://hub.docker.com/r/moefurina/ncm-api) · [OpenCC Python 依赖](https://pypi.org/project/opencc-python-reimplemented/0.1.7/)
 
 停止服务可在项目目录运行 `docker compose down`。
