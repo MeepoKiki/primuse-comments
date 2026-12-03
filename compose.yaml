@@ -5,7 +5,7 @@ services:
     environment:
       ENABLE_GENERAL_UNBLOCK: "false"
   comments:
-    build: .
+    image: ghcr.io/meepokiki/primuse-comments:1.1.0
     restart: unless-stopped
     depends_on:
       - netease

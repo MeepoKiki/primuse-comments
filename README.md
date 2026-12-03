@@ -4,13 +4,16 @@
 
 ## 部署
 
-从本项目的 Releases 下载并解压版本包，在包含 `compose.yaml` 的目录运行：
+在群晖 Container Manager 的「项目」中导入下方的 `compose.yaml` 并启动，或在装有 Docker Compose 的服务器上运行以下命令。只需这一个文件，Docker 会按处理器自动选择 AMD64 或 ARM64 镜像。
 
 ```sh
-docker compose up -d --build
+curl -fL -o compose.yaml https://github.com/MeepoKiki/primuse-comments/releases/download/v1.1.0/compose.yaml
+docker compose up -d
 ```
 
 默认入口为 `http://127.0.0.1:18763/primuse/comments`。此地址仅限部署主机访问。要在手机上使用，请将自己的 HTTPS 域名反向代理到这个入口，并在 Primuse 的评论源中填写完整地址，例如 `https://music.example.com/primuse/comments`。若端口已占用，可在同一目录的 `.env` 中设置 `PRIMUSE_PORT=18764`，并相应调整代理目标。接口本身没有账号认证。
+
+已有部署升级时，先备份当前 Compose 文件，保留原项目名、端口和反向代理。使用新版 Compose 执行 `docker compose pull` 和 `docker compose up -d`。原来通过源码挂载或自定义网络部署的用户，请先将自己的部署设置合并到新文件。Primuse 可以继续使用原评论地址。
 
 ## 验证
 
@@ -34,7 +37,7 @@ curl -G 'http://127.0.0.1:18763/primuse/comments' \
 
 有正文时，响应的 `source` 为 `netease` 或 `qq`，`songId` 是对应平台的曲目 ID。评论文本在 `comments[].content`。有下一页时检查 `hasMore` 和 `nextCursor`。空数组表示本次没有取得可显示的评论；上游没有公开评论、标签缺失或无法确认录音均可能导致为空。上游请求异常可能返回 HTTP 502。
 
-## 第一版的匹配规则
+## 匹配规则
 
 - 优先查网易云；首页没有匹配到评论时，继续查 QQ 音乐。
 - 用 OpenCC 统一简繁体，并识别部分中英文双语歌名、歌手目录别名和经过核对的艺名，例如 A-Mei Chang／张惠妹。
@@ -43,8 +46,14 @@ curl -G 'http://127.0.0.1:18763/primuse/comments' \
 
 QQ 的歌曲搜索和按 ID 读取评论是两个独立的接口。若搜索暂时返回零个候选，新启动的服务可能查不到一首实际有评论的歌；已缓存成功匹配的实例仍有机会显示评论。空搜索不会写入歌曲匹配缓存，可以稍后重试。
 
-首次构建需要能访问 Docker Hub 和 PyPI；运行时需要能访问两家音乐平台。网易云适配服务和简繁转换库分别由上游独立维护。[网易云适配镜像](https://hub.docker.com/r/moefurina/ncm-api) · [OpenCC Python 依赖](https://pypi.org/project/opencc-python-reimplemented/0.1.7/)
+首次安装需能访问 GitHub 容器仓库（GHCR）和 Docker Hub。运行时需能访问两家音乐平台。[评论服务镜像](https://github.com/MeepoKiki/primuse-comments/pkgs/container/primuse-comments) · [网易云适配镜像](https://hub.docker.com/r/moefurina/ncm-api)
 
 停止服务可在项目目录运行 `docker compose down`。
 
 如果 Docker 提示 `could not find an available, non-overlapping IPv4 address pool`，表示宿主机的默认网络地址池已用尽。请为本项目的 Compose 默认网络指定一个与本机局域网、VPN 和现有容器网络都不重叠的子网，再重新启动。
+
+## 开发与回归
+
+在源码目录执行 `python -m pip install --require-hashes -r requirements.txt`，然后执行 `python -m unittest discover -s tests -v`。测试通过本地 HTTP 入口查询 19 组历史歌曲及版本，使用固定平台元数据和模拟评论，覆盖热门、最新、翻页、错误歌手、场次冲突、空结果恢复及双来源回退。
+
+GitHub Actions 在原生 AMD64 和 ARM64 机器上运行同一套测试。发布版本时，流程将通过测试的两个镜像合并到同一个版本标签，再在两种架构上以匿名身份使用单份 Compose 试装。两边均通过后发布 GitHub Release。[版本记录](CHANGELOG.md)
