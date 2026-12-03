@@ -535,6 +535,129 @@ def qq_comments(song, sort, page, size, seq):
             'nextCursor': f'qq:{song}:{rows[-1]["SeqNo"]}' if has_more else ''}
 
 
+# Verified NetEase Cloud Music bracketed emoji lexicon:
+# 1) Official web core_*.js i0O table (59 non-numeric entries; bare numeric '[18]' excluded
+#    so ordinary numbered brackets stay intact).
+# 2) Real-sample-verified NetEase mobile comment panel / Duoduo / Eggy Party tokens observed in
+#    live comment payloads; unverified guesses and non-emoji tags ('[VIP]', '[音频]') are omitted.
+NETEASE_EMOJIS = {
+    # Official NetEase web core_*.js lexicon (s1.music.126.net/style/web2/emt/emoji_{ID}.png)
+    '大笑': '😃', '可爱': '😊', '憨笑': '☺️', '色': '😍', '亲亲': '😘', '惊恐': '😱',
+    '流泪': '😢', '亲': '😚', '呆': '😳', '哀伤': '😔', '呲牙': '😁', '吐舌': '😝',
+    '撇嘴': '😒', '怒': '😡', '奸笑': '😏', '汗': '😓', '痛苦': '😖', '惶恐': '😰',
+    '生病': '😨', '口罩': '😷', '大哭': '😭', '晕': '😵', '发怒': '👿', '开心': '😄',
+    '鬼脸': '😜', '皱眉': '😞', '流感': '😪', '爱心': '❤️', '心碎': '💔', '钟情': '💘',
+    '星星': '⭐', '生气': '💢', '便便': '💩', '强': '👍', '弱': '👎', '拜': '🙏',
+    '牵手': '👫', '跳舞': '👯', '禁止': '🙅', '这边': '💁', '爱意': '💏', '示爱': '💑',
+    '嘴唇': '💋', '狗': '🐶', '猫': '🐱', '猪': '🐷', '兔子': '🐰', '小鸡': '🐤',
+    '公鸡': '🐔', '幽灵': '👻', '圣诞': '🎅', '外星': '👽', '钻石': '💎', '礼物': '🎁',
+    '男孩': '👦', '女孩': '👧', '蛋糕': '🎂', '圈': '⭕', '叉': '❌',
+    # Real-sample-verified NetEase mobile comment panel & Duoduo / Eggy Party built-in emojis
+    '爆笑': '🤣', '笑哭了': '😂', '笑了': '😆', '偷笑': '🤭', '捂脸': '🤦',
+    '哭哭': '😭', '好听哭了': '😭', '感动': '🥹', '抱抱你': '🤗',
+    '红心': '❤️', '心动': '💓', '亲吻': '😘', '害羞': '😊', '装可爱': '🥰',
+    '星星眼': '🤩', '期待': '🤩', '许愿': '🙏', '认可': '👍', '很棒': '👏',
+    '打Call': '🙌', '庆祝': '🎉', '嗨起来': '🥳', '欣赏音乐': '🎧', 'EMO听歌': '😔',
+    '提问': '🤔', '愤怒': '😡', '难过': '🙁', '唉': '😔', '乞求': '🥺', '头秃': '🤯',
+    '旺柴': '🐶',
+    '多多大哭': '😭', '多多大笑': '😄', '多多耍酷': '😎',
+    '多多瞌睡': '😴', '多多比耶': '✌️', '多多捂脸': '🤦',
+    '蛋仔大笑': '😄', '蛋仔喜欢': '😍',
+}
+
+URL_SCHEME_RE = re.compile(r'https?://', re.I)
+URL_STOP_CHARS = frozenset('<>"（）《》【】，。！？；：“”‘’')
+SUPPORTED_REPLY_KEYS = ('beReplied', 'replies', 'children', 'subComments')
+
+
+def _scan_url_end(text, start, scheme_end):
+    wrapped_paren = start > 0 and text[start - 1] == '('
+    wrapped_bracket = start > 0 and text[start - 1] == '['
+    wrapped_apos = start > 0 and text[start - 1] == "'"
+    paren_depth = 0
+    bracket_depth = 0
+    i = scheme_end
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace() or ch in URL_STOP_CHARS:
+            break
+        if ch == "'" and wrapped_apos:
+            break
+        if ch == '(':
+            paren_depth += 1
+        elif ch == ')':
+            if paren_depth > 0:
+                paren_depth -= 1
+            elif wrapped_paren:
+                break
+        elif ch == '[':
+            bracket_depth += 1
+        elif ch == ']':
+            if bracket_depth > 0:
+                bracket_depth -= 1
+            elif wrapped_bracket:
+                break
+        i += 1
+    return i
+
+
+def render_netease_emojis(text):
+    if not isinstance(text, str) or '[' not in text:
+        return text
+    out = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        b_idx = text.find('[', pos)
+        if b_idx == -1:
+            out.append(text[pos:])
+            break
+        m_url = URL_SCHEME_RE.search(text, pos)
+        if m_url is not None and m_url.start() < b_idx:
+            url_end = _scan_url_end(text, m_url.start(), m_url.end())
+            out.append(text[pos:url_end])
+            pos = url_end
+            continue
+        out.append(text[pos:b_idx])
+        close_idx = text.find(']', b_idx + 1)
+        if close_idx == -1:
+            out.append(text[b_idx:])
+            break
+        inner = text[b_idx + 1:close_idx]
+        if '\n' in inner or '\r' in inner or '[' in inner:
+            out.append('[')
+            pos = b_idx + 1
+            continue
+        out.append(NETEASE_EMOJIS.get(inner, text[b_idx:close_idx + 1]))
+        pos = close_idx + 1
+    return ''.join(out)
+
+
+def format_netease_comment(comment):
+    if not isinstance(comment, dict):
+        return comment
+    out = dict(comment)
+    if isinstance(out.get('content'), str):
+        out['content'] = render_netease_emojis(out['content'])
+    for rkey in SUPPORTED_REPLY_KEYS:
+        replies = out.get(rkey)
+        if isinstance(replies, list) and replies:
+            new_replies = []
+            for item in replies:
+                if isinstance(item, dict):
+                    rcopy = dict(item)
+                    for ckey in ('content', 'text', 'body'):
+                        if ckey in rcopy and isinstance(rcopy[ckey], str):
+                            rcopy[ckey] = render_netease_emojis(rcopy[ckey])
+                            break
+                    new_replies.append(rcopy)
+                else:
+                    new_replies.append(item)
+            out[rkey] = new_replies
+    return out
+
+
 # The single has different release titles across regional catalogs.
 TRACK_TITLE_ALIASES = {
     (norm(artist), norm(title)): '甲乙丙丁 (你我怎么两清)'
@@ -546,7 +669,7 @@ TRACK_TITLE_ALIASES = {
 def netease_comments_page(song, sort, page, size, raw_cursor):
     data = api('comment/new', type=0, id=song, pageNo=page, pageSize=size,
                sortType=3 if sort == 'latest' else 2, cursor=raw_cursor or '0')['data']
-    comments = [c for c in (data.get('comments') or []) if str(c.get('content') or '').strip()]
+    comments = [format_netease_comment(c) for c in (data.get('comments') or []) if str(c.get('content') or '').strip()]
     has_more = bool(comments and data.get('hasMore', False))
     raw_next = str(data.get('cursor') or '')
     return {

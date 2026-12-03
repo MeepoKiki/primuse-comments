@@ -2,6 +2,8 @@
 
 给 Primuse 提供网易云音乐和 QQ 音乐的热门评论、最新评论和翻页。适合在装有 Docker Compose 的 NAS 或服务器上自托管。Primuse 传入歌曲标签即可查询，本服务无需访问曲库数据库。
 
+网易云评论和引用回复中的常见表情标记会显示为标准表情，例如 `[强]` → 👍、`[爱心]` → ❤️。QQ 音乐评论沿用原始正文和表情。
+
 ## 部署
 
 在群晖 Container Manager 中新建「项目」，将下方配置粘贴到 YAML 编辑器后启动。也可以把它保存为 `compose.yaml`，在同一目录运行 `docker compose up -d`。Docker 会自动选择 AMD64 或 ARM64 镜像。
@@ -14,7 +16,7 @@ services:
     environment:
       ENABLE_GENERAL_UNBLOCK: "false"
   comments:
-    image: ghcr.io/meepokiki/primuse-comments:1.1.0
+    image: ghcr.io/meepokiki/primuse-comments:1.1.1
     restart: unless-stopped
     depends_on:
       - netease
@@ -25,7 +27,7 @@ services:
 在新建的空目录中，也可以用以下命令下载同一份配置并启动：
 
 ```sh
-curl -fL -o compose.yaml https://github.com/MeepoKiki/primuse-comments/releases/download/v1.1.0/compose.yaml
+curl -fL -o compose.yaml https://github.com/MeepoKiki/primuse-comments/releases/download/v1.1.1/compose.yaml
 docker compose up -d
 ```
 

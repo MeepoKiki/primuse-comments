@@ -1,5 +1,11 @@
 # 版本记录
 
+## v1.1.1
+
+- 修复网易云评论和引用回复中直接显示 `[强]`、`[爆笑]`、`[爱心]` 等文字标记的问题。热门、最新和后续页面均支持 98 种已识别的表情标记。
+- 保留 QQ 音乐的原生表情与 `[音频]` 提示。网易云正文中的未知标记、已有 Unicode 表情和 HTTP(S) 链接保留原文。
+- 部署可下载独立的 `compose.yaml`，完整源码、部署说明和测试随 `primuse-comments-1.1.1.zip` 提供。已有 Compose 部署可将评论镜像版本更新为 `1.1.1`，在原项目目录执行 `docker compose pull comments` 和 `docker compose up -d comments`。Primuse 继续使用原评论链接。
+
 ## v1.1.0
 
 - 提供适用于 AMD64 和 ARM64 的评论服务镜像。下载单份 `compose.yaml` 即可部署。
