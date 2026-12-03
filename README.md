@@ -44,3 +44,5 @@ curl -G 'http://127.0.0.1:18763/primuse/comments' \
 首次构建需要能访问 Docker Hub 和 PyPI；运行时需要能访问两家音乐平台。网易云适配服务和简繁转换库分别由上游独立维护。[网易云适配镜像](https://hub.docker.com/r/moefurina/ncm-api) · [OpenCC Python 依赖](https://pypi.org/project/opencc-python-reimplemented/0.1.7/)
 
 停止服务可在项目目录运行 `docker compose down`。
+
+如果 Docker 提示 `could not find an available, non-overlapping IPv4 address pool`，表示宿主机的默认网络地址池已用尽。请为本项目的 Compose 默认网络指定一个与本机局域网、VPN 和现有容器网络都不重叠的子网，再重新启动。
