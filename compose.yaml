@@ -5,9 +5,16 @@ services:
     environment:
       ENABLE_GENERAL_UNBLOCK: "false"
   comments:
-    image: ghcr.io/meepokiki/primuse-comments:1.1.1
+    image: ghcr.io/meepokiki/primuse-comments:1.2.0
     restart: unless-stopped
+    environment:
+      PRIMUSE_MATCH_INDEX: /var/lib/primuse/matches.db
+    volumes:
+      - match-index:/var/lib/primuse
     depends_on:
       - netease
     ports:
       - "127.0.0.1:${PRIMUSE_PORT:-18763}:8080"
+
+volumes:
+  match-index:

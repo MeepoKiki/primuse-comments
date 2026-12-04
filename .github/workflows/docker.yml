@@ -103,16 +103,33 @@ jobs:
           trap 'docker compose down' EXIT
           docker compose pull
           docker compose up -d --no-build
-          for i in {1..30}; do
-            if docker compose exec -T comments python -c \
-              "import socket; socket.create_connection(('netease', 3000), 2).close()" &&
-              [ "$(curl -s -o /tmp/primuse-body -w '%{http_code}' http://127.0.0.1:18763/primuse/comments)" = 400 ]; then
-              jq -e '.error == "Missing title"' /tmp/primuse-body && exit 0
-            fi
-            sleep 2
-          done
-          docker compose logs --tail 25
-          exit 1
+          ready() {
+            for i in {1..30}; do
+              if docker compose exec -T comments python -c \
+                "import socket; socket.create_connection(('netease', 3000), 2).close()" &&
+                [ "$(curl -s -o /tmp/primuse-body -w '%{http_code}' http://127.0.0.1:18763/primuse/comments)" = 400 ] &&
+                jq -e '.error == "Missing title"' /tmp/primuse-body; then
+                return 0
+              fi
+              sleep 2
+            done
+            docker compose logs --tail 25
+            return 1
+          }
+          ready
+          docker compose exec -T comments python - <<'PY'
+          import os, sqlite3
+          with sqlite3.connect(os.environ["PRIMUSE_MATCH_INDEX"]) as db:
+              assert db.execute("SELECT count(*) FROM matches").fetchone() == (0,)
+              db.execute("INSERT INTO matches VALUES(?,?,?,?,?)", ("ci-fixture", "hot", "qq", 1, 1))
+          PY
+          docker compose up -d --no-deps --force-recreate comments
+          ready
+          docker compose exec -T comments python - <<'PY'
+          import os, sqlite3
+          with sqlite3.connect(os.environ["PRIMUSE_MATCH_INDEX"]) as db:
+              assert db.execute("SELECT song FROM matches WHERE track=?", ("ci-fixture",)).fetchone() == (1,)
+          PY
 
   release:
     needs: verify-compose

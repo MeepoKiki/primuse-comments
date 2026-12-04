@@ -44,7 +44,9 @@ class Catalog:
         rows = [] if p["id"] in self.empty_comment_ids else [{"content": body, "time": 102 - page}]
         return {"data": {"comments": rows, "hasMore": page == 1, "cursor": "101", "totalCount": 2}}
 
-    def qq(self, endpoint, params):
+    def qq(self, endpoint, params, timeout=6):
+        if endpoint.endswith("/smartbox_new.fcg"):
+            return {"data": {"song": {"itemlist": []}}}
         if endpoint.endswith("/client_search_cp"):
             if params["t"] == 9:
                 return {"data": {"singer": {"list": []}}}
@@ -77,7 +79,8 @@ class CommentsRegression(unittest.TestCase):
 
     def setUp(self):
         self.catalog = Catalog()
-        for resolver in (comments.resolve_candidates, comments.resolve_qq_candidates, comments.artist_aliases):
+        for resolver in (comments.resolve_candidates, comments.initial_qq_candidates,
+                         comments.resolve_qq_candidates, comments.artist_aliases):
             resolver.cache_clear()
         for name, stub in (("api", self.catalog.netease), ("qq_request", self.catalog.qq)):
             mock = patch.object(comments, name, stub)
@@ -123,3 +126,35 @@ class CommentsRegression(unittest.TestCase):
         self.catalog.empty_comment_ids.add(upstream.id)
         result = self.fetch(case.request)
         self.assertEqual((result["source"], result["songId"]), ("qq", case.recording.id))
+
+    def test_verified_qq_suggestion_and_full_search_fallback(self):
+        title = "'Til We Die"
+        album = "LEMONADE - The 2nd Album"
+        track = (title, "aespa", album + " (NINGNING Special Version)", 203)
+        hint = dict(name=title, singer="aespa", mid="abc", id="123")
+        details = dict(name=title, singer=[{"name": "aespa"}], id=123, mid="abc",
+                       album={"name": album}, interval=203)
+        for label, hints, changes, expected in [
+                ("verified", [hint], {}, 123), ("ambiguous", [hint, hint], {}, 456),
+                ("wrong singer", [hint], {"singer": [{"name": "Slipknot"}]}, 456),
+                ("other edition", [hint], {"album": {"name": "Elsewhere"}}, 456),
+                ("different length", [hint], {"interval": 220}, 456),
+                ("different id", [hint], {"id": 321}, 456), ("upstream offline", None, {}, 456)]:
+            with self.subTest(label=label):
+                comments.initial_qq_candidates.cache_clear()
+                def search(endpoint, params, timeout=6):
+                    if endpoint.endswith("smartbox_new.fcg"):
+                        if hints is None:
+                            raise OSError("unavailable")
+                        return {"data": {"song": {"itemlist": hints}}}
+                    return {"req": {"code": 0, "data": {"track_info": dict(details, **changes)}}}
+                with patch.object(comments, "qq_request", search), \
+                     patch.object(comments, "resolve_qq_candidates", return_value=(456,)) as full:
+                    candidates = comments.qq_candidates_for_comments(track)
+                    self.assertEqual(next(candidates), expected)
+                    if expected == 123:
+                        full.assert_not_called()
+                        self.assertEqual(list(candidates), [456], "empty quick result lost full fallback")
+                    else:
+                        full.assert_called_once()
+        self.assertFalse(comments.quick_album_matches(album + " (Remix Special Version)", album))

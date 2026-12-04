@@ -1,7 +1,11 @@
 import json
+import os
 import re
+import sqlite3
+import time
 import unicodedata
 from collections import OrderedDict
+from contextlib import closing
 from opencc import OpenCC
 from functools import lru_cache
 from html import unescape
@@ -447,11 +451,11 @@ def resolve(title, artist, album, duration):
     return cands[0] if cands else None
 
 
-def qq_request(endpoint, params):
+def qq_request(endpoint, params, timeout=6):
     request = Request(endpoint + '?' + urlencode(params), headers={
         'Referer': 'https://y.qq.com/', 'User-Agent': 'Mozilla/5.0',
     })
-    with urlopen(request, timeout=6) as response:
+    with urlopen(request, timeout=timeout) as response:
         try:
             data = json.load(response)
         except ValueError as exc:
@@ -505,6 +509,65 @@ def resolve_qq_candidates(title, artist, album, duration):
 def resolve_qq(title, artist, album, duration):
     cands = resolve_qq_candidates(title, artist, album, duration)
     return cands[0] if cands else None
+
+
+def quick_album_matches(album, cand_album):
+    if base_edition_album_matches(album, cand_album):
+        return True
+    # Some labels issue the same album with a member name on the packaging.
+    edition = re.fullmatch(r'(.+?)\s*\(([\w -]+?) Special Version\)\s*', album, re.I)
+    return bool(edition and not VERSION_TAG_RE.search(edition[2]) and norm(cand_album)
+                and norm(edition[1]) == norm(cand_album))
+
+
+def quick_qq_song(title, artist, album, duration):
+    """Confirm a unique suggestion against the full recording metadata."""
+    if not (norm(title) and norm(artist) and album and duration > 0):
+        return None
+    query = next(search_queries(title, artist))
+    try:
+        hints = qq_request('https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg',
+                           {'key': query, 'format': 'json', 'platform': 'yqq.json'}, timeout=1.5)
+        matches = [r for r in hints['data']['song']['itemlist']
+                   if norm(r['name']) == norm(title) and norm(r['singer']) == norm(artist)]
+        if len(matches) != 1:
+            return None
+        hint = matches[0]
+        payload = {'comm': {'ct': 24, 'cv': 0, 'format': 'json'},
+                   'req': {'module': 'music.pf_song_detail_svr', 'method': 'get_song_detail_yqq',
+                           'param': {'song_mid': hint['mid']}}}
+        detail = qq_request('https://u.y.qq.com/cgi-bin/musicu.fcg',
+                            {'data': json.dumps(payload)}, timeout=1.5)['req']
+        if detail['code'] != 0:
+            return None
+        song = detail['data']['track_info']
+        names = [s['name'] for s in song['singer']]
+        cand_album = song['album']['name']
+        if (song['id'] > 0 and song['id'] == int(hint['id']) and song['mid'] == hint['mid']
+                and norm(song['name']) == norm(title) and len(names) == 1 and norm(names[0]) == norm(artist)
+                and song['interval'] > 0 and abs(song['interval'] - duration) <= 2
+                and version_compatible(title, album, song['name'], cand_album)
+                and quick_album_matches(album, cand_album)):
+            return song['id']
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+@positive_lru_cache(maxsize=1024)
+def initial_qq_candidates(*track):
+    song = quick_qq_song(*track)
+    candidates = (song,) if song else resolve_qq_candidates(*track)
+    return candidates, bool(candidates)
+
+
+def qq_candidates_for_comments(track):
+    initial = initial_qq_candidates(*track)
+    yield from initial
+    # Reached only if the initial candidates had no comments. Keep the full
+    # catalogue search's alternate-edition fallback, skipping IDs already read.
+    if initial:
+        yield from (song for song in resolve_qq_candidates(*track) if song not in initial)
 
 
 def qq_comments(song, sort, page, size, seq):
@@ -682,7 +745,38 @@ def netease_comments_page(song, sort, page, size, raw_cursor):
     }
 
 
+INDEX_PATH = os.environ.get('PRIMUSE_MATCH_INDEX')
+INDEX_TTL = 30 * 86400
+
+
+def initialize_index(path):
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS matches (
+                track TEXT NOT NULL, sort TEXT NOT NULL, source TEXT NOT NULL,
+                song INTEGER NOT NULL, checked INTEGER NOT NULL,
+                PRIMARY KEY(track,sort)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS excluded (
+                track TEXT NOT NULL, source TEXT NOT NULL, song INTEGER NOT NULL,
+                PRIMARY KEY(track,source,song)) WITHOUT ROWID;
+        """)
+
+
+def index_query(sql, args):
+    try:
+        with closing(sqlite3.connect(INDEX_PATH, timeout=0.2, isolation_level=None)) as db:
+            return db.execute(sql, args).fetchone()
+    except sqlite3.Error:
+        # Serving live comments still works when the optional index is offline.
+        return None
+
+
+def track_key(track):
+    return json.dumps(track, ensure_ascii=False, separators=(',', ':'))
+
+
 def get_comments(track, sort, page, size, cursor):
+    original = track
     title, artist, album, duration = track
     title = TRACK_TITLE_ALIASES.get((norm(artist), norm(title)), title)
     track = title, artist, album, duration
@@ -703,14 +797,55 @@ def get_comments(track, sort, page, size, cursor):
             return qq_comments(song, sort, page, size, rest)
         return {'comments': [], 'total': 0, 'hasMore': False}
 
+    if not (INDEX_PATH and page == 1 and not cursor and all(original) and duration > 0):
+        return search_comments(track, sort, page, size, cursor)
+
+    key = track_key(original)
+    order = 'latest' if sort == 'latest' else 'hot'
+    link = index_query('SELECT source,song FROM matches WHERE track=? AND sort=? AND checked>=?',
+                       (key, order, int(time.time()) - INDEX_TTL))
+    missed = None
+    error = None
+    if link:
+        source, song = link
+        try:
+            if source == 'netease':
+                missed = netease_comments_page(song, sort, page, size, '')
+            elif source == 'qq':
+                missed = qq_comments(song, sort, page, size, '')
+            if missed and missed['comments']:
+                return missed
+        except (OSError, KeyError, ValueError) as exc:
+            error = exc
+        if missed is not None:
+            index_query('DELETE FROM matches WHERE track=? AND sort=? AND source=? AND song=?',
+                        (key, order, source, song))
+    result = search_comments(track, sort, page, size, cursor, skip=link)
+    if result['comments']:
+        source, song = result['source'], result['songId']
+        index_query('''INSERT OR REPLACE INTO matches (track,sort,source,song,checked)
+                       SELECT ?,?,?,?,? WHERE NOT EXISTS
+                       (SELECT 1 FROM excluded WHERE track=? AND source=? AND song=?)''',
+                    (key, order, source, song, int(time.time()), key, source, song))
+        return result
+    if error is not None:
+        raise OSError('Indexed comments unavailable') from error
+    return missed or result
+
+
+def search_comments(track, sort, page, size, cursor, skip=None):
     for song in resolve_candidates(*track):
+        if skip == ('netease', song):
+            continue
         res = netease_comments_page(song, sort, page, size, cursor)
         if res['comments'] or page > 1:
             return res
 
-    qq_cands = resolve_qq_candidates(*track)
+    qq_cands = qq_candidates_for_comments(track)
     first_qq_empty = None
     for song in qq_cands:
+        if skip == ('qq', song):
+            continue
         res = qq_comments(song, sort, page, size, '')
         if res['comments'] or page > 1:
             return res
@@ -757,4 +892,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
+    if INDEX_PATH:
+        try:
+            initialize_index(INDEX_PATH)
+        except sqlite3.Error:
+            INDEX_PATH = None
     ThreadingHTTPServer(('0.0.0.0', 8080), Handler).serve_forever()

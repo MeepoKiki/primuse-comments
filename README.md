@@ -16,24 +16,39 @@ services:
     environment:
       ENABLE_GENERAL_UNBLOCK: "false"
   comments:
-    image: ghcr.io/meepokiki/primuse-comments:1.1.1
+    image: ghcr.io/meepokiki/primuse-comments:1.2.0
     restart: unless-stopped
+    environment:
+      PRIMUSE_MATCH_INDEX: /var/lib/primuse/matches.db
+    volumes:
+      - match-index:/var/lib/primuse
     depends_on:
       - netease
     ports:
       - "127.0.0.1:${PRIMUSE_PORT:-18763}:8080"
+
+volumes:
+  match-index:
 ```
 
 在新建的空目录中，也可以用以下命令下载同一份配置并启动：
 
 ```sh
-curl -fL -o compose.yaml https://github.com/MeepoKiki/primuse-comments/releases/download/v1.1.1/compose.yaml
+curl -fL -o compose.yaml https://github.com/MeepoKiki/primuse-comments/releases/download/v1.2.0/compose.yaml
 docker compose up -d
 ```
 
 默认入口为 `http://127.0.0.1:18763/primuse/comments`。此地址仅限部署主机访问。要在手机上使用，请将自己的 HTTPS 域名反向代理到这个入口，并在 Primuse 的评论源中填写完整地址，例如 `https://music.example.com/primuse/comments`。若端口已占用，可在同一目录的 `.env` 中设置 `PRIMUSE_PORT=18764`，并相应调整代理目标。接口本身没有账号认证。
 
 已有部署升级时，先备份当前 Compose 文件，保留原项目名、端口和反向代理。使用新版 Compose 执行 `docker compose pull` 和 `docker compose up -d`。原来通过源码挂载或自定义网络部署的用户，请先将自己的部署设置合并到新文件。Primuse 可以继续使用原评论地址。
+
+## 搜索加速与索引
+
+新安装从空索引开始。首次成功匹配后，服务按原始歌名、歌手、专辑、整数时长和热门／最新排序保存平台曲目编号。后续首页请求直接用编号读取实时评论。记录有效期为 30 天；标签变化、记录过期、原编号读不到评论时，会重新匹配。学习记录需要完整的四项歌曲标签和有正文的首页结果。
+
+从 v1.1.1 升级时，请同时更新镜像、`PRIMUSE_MATCH_INDEX` 和数据卷配置。默认的 `match-index` 命名卷可跨容器重建保存索引。保持 Compose 项目名一致，执行 `docker compose down` 时请保留数据卷；`down -v` 会删除项目的命名卷。回退时，在原项目目录恢复备份的 Compose 文件并执行 `docker compose up -d`。
+
+已有自建索引的部署应继续挂载原数据目录到 `/var/lib/primuse`，并先停评论容器、备份整个索引目录。使用发布镜像时，确保容器用户 `nobody`（UID 65534）能读写该目录和数据库文件。使用发布镜像自带的新版程序时，请移除旧的 `/app/comments.py` 源码挂载。
 
 ## 验证
 
@@ -43,6 +58,7 @@ docker compose up -d
 curl -G 'http://127.0.0.1:18763/primuse/comments' \
   --data-urlencode 'title=坏的好人' \
   --data-urlencode 'artist=A-Mei Chang' \
+  --data-urlencode 'album=偷故事的人' --data-urlencode 'duration=324' \
   --data-urlencode 'sort=hot' --data-urlencode 'limit=5'
 ```
 
@@ -59,12 +75,12 @@ curl -G 'http://127.0.0.1:18763/primuse/comments' \
 
 ## 匹配规则
 
-- 优先查网易云；首页没有匹配到评论时，继续查 QQ 音乐。
+- 首次匹配优先查网易云。需要查 QQ 音乐时，先用搜索建议找唯一候选，再从歌曲详情核对编号、歌名、歌手、专辑和时长。无法确认或候选没有评论时，回到完整搜索。
 - 用 OpenCC 统一简繁体，并识别部分中英文双语歌名、歌手目录别名和经过核对的艺名，例如 A-Mei Chang／张惠妹。
 - 对影视副标题、合唱署名、现场录音结合专辑、版本标记及可用时长筛选。标签不足时仍可能漏配或串版本。
 - 翻页游标携带平台和曲目 ID，避免第二页重新搜索到另一首歌。
 
-QQ 的歌曲搜索和按 ID 读取评论是两个独立的接口。若搜索暂时返回零个候选，新启动的服务可能查不到一首实际有评论的歌；已缓存成功匹配的实例仍有机会显示评论。空搜索不会写入歌曲匹配缓存，可以稍后重试。
+QQ 的歌曲搜索和按编号读取评论使用独立接口。命中持久化索引时，即使歌曲搜索暂时故障，只要评论接口可用，仍可读取评论。首次搜索耗时取决于上游响应。
 
 首次安装需能访问 GitHub 容器仓库（GHCR）和 Docker Hub。运行时需能访问两家音乐平台。[评论服务镜像](https://github.com/MeepoKiki/primuse-comments/pkgs/container/primuse-comments) · [网易云适配镜像](https://hub.docker.com/r/moefurina/ncm-api)
 
