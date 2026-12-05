@@ -16,7 +16,7 @@ services:
     environment:
       ENABLE_GENERAL_UNBLOCK: "false"
   comments:
-    image: ghcr.io/meepokiki/primuse-comments:1.2.0
+    image: ghcr.io/meepokiki/primuse-comments:1.3.0
     restart: unless-stopped
     environment:
       PRIMUSE_MATCH_INDEX: /var/lib/primuse/matches.db
@@ -34,7 +34,7 @@ volumes:
 在新建的空目录中，也可以用以下命令下载同一份配置并启动：
 
 ```sh
-curl -fL -o compose.yaml https://github.com/MeepoKiki/primuse-comments/releases/download/v1.2.0/compose.yaml
+curl -fL -o compose.yaml https://github.com/MeepoKiki/primuse-comments/releases/download/v1.3.0/compose.yaml
 docker compose up -d
 ```
 
@@ -43,6 +43,8 @@ docker compose up -d
 已有部署升级时，先备份当前 Compose 文件，保留原项目名、端口和反向代理。使用新版 Compose 执行 `docker compose pull` 和 `docker compose up -d`。原来通过源码挂载或自定义网络部署的用户，请先将自己的部署设置合并到新文件。Primuse 可以继续使用原评论地址。
 
 ## 搜索加速与索引
+
+从 v1.2.0 升级时，在原项目目录把评论镜像标签改为 `1.3.0`，保留索引数据卷，然后运行 `docker compose pull comments` 和 `docker compose up -d --no-deps comments`。启动时会在原 SQLite 索引中补建地区曲名表。新安装从空库开始积累本机的匹配记录。
 
 新安装从空索引开始。首次成功匹配后，服务按原始歌名、歌手、专辑、整数时长和热门／最新排序保存平台曲目编号。后续首页请求直接用编号读取实时评论。记录有效期为 30 天；标签变化、记录过期、原编号读不到评论时，会重新匹配。学习记录需要完整的四项歌曲标签和有正文的首页结果。
 
@@ -75,6 +77,10 @@ curl -G 'http://127.0.0.1:18763/primuse/comments' \
 
 ## 匹配规则
 
+常规匹配未取得评论时，若请求含完整的歌名、歌手、专辑和时长，服务会尝试地区曲名。它可以查询 Apple 的美国和台湾发行目录，核对曲目编号、歌手编号和时长，再用当地名称去网易云和 QQ 音乐查评论。例如英文标签 `The Hoarder · Hebe Tien` 可以对应《值得纪念的垃圾》。这条回退路径需要能访问 `itunes.apple.com`。
+
+对于把影视说明或 `feat.` 写进歌名的曲目，服务可分开核对主歌名和参与歌手，再检查时长和版本。QQ 歌曲详情中的完整标题也参与核对，便于区分原版、混音版和伴奏版。
+
 - 首次匹配优先查网易云。需要查 QQ 音乐时，先用搜索建议找唯一候选，再从歌曲详情核对编号、歌名、歌手、专辑和时长。无法确认或候选没有评论时，回到完整搜索。
 - 用 OpenCC 统一简繁体，并识别部分中英文双语歌名、歌手目录别名和经过核对的艺名，例如 A-Mei Chang／张惠妹。
 - 对影视副标题、合唱署名、现场录音结合专辑、版本标记及可用时长筛选。标签不足时仍可能漏配或串版本。
@@ -90,7 +96,7 @@ QQ 的歌曲搜索和按编号读取评论使用独立接口。命中持久化�
 
 ## 开发与回归
 
-在源码目录执行 `python -m pip install --require-hashes -r requirements.txt`，然后执行 `python -m unittest discover -s tests -v`。测试通过本地 HTTP 入口查询 19 组历史歌曲及版本，使用固定平台元数据和模拟评论，覆盖热门、最新、翻页、错误歌手、场次冲突、空结果恢复及双来源回退。
+在源码目录执行 `python -m pip install --require-hashes -r requirements.txt`，然后执行 `python -m unittest discover -s tests -v`。测试通过本地 HTTP 入口查询 25 组歌曲及版本，覆盖热门、最新和翻页。其他用例检查地区曲目编号、影视副标题、合作署名、索引持久化和来源回退。
 
 GitHub Actions 在原生 AMD64 和 ARM64 机器上运行同一套测试。发布版本时，流程将通过测试的两个镜像合并到同一个版本标签，再在两种架构上以匿名身份使用单份 Compose 试装。两边均通过后发布 GitHub Release。[版本记录](CHANGELOG.md)
 

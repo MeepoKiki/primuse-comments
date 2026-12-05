@@ -20,6 +20,18 @@ class Case(NamedTuple):
 
 
 CASES = [
+    Case(("Play On", "邓紫棋", "Play On - Single", 213), "任天堂 邓紫棋",
+         Recording("netease", 3461983295, "任天堂", ("G.E.M.邓紫棋",), "任天堂", 214)),
+    Case(("Play On", "Aaron Frazer", "Into The Blue", 168), "Play On Aaron Frazer",
+         Recording("netease", 2135685670, "Play On", ("Aaron Frazer",), "Into The Blue", 168)),
+    Case(("愿得一人心", "周深", "深深愛你", 301), "愿得一心人 周深",
+         Recording("netease", 1401790402, "愿得一心人", ("周深",), "愿得一心人", 300)),
+    Case(("愿得一人心", "李行亮", "中国HIFI好声音2", 277), "愿得一人心 李行亮",
+         Recording("netease", 25731646, "愿得一人心", ("李行亮",), "中国HIFI好声音2", 277)),
+    Case(("Against the Wind", "邓紫棋", "新的心跳", 225), "一路逆风 邓紫棋",
+         Recording("netease", 36103237, "一路逆风", ("G.E.M.邓紫棋",), "新的心跳", 226)),
+    Case(("Against the Wind", "Bob Seger", "Against the Wind", 334), "Against the Wind Bob Seger",
+         Recording("netease", 19479805, "Against the Wind", ("Bob Seger",), "Against the Wind", 334)),
     Case(("現代的男女你如何看待", "EggPlantEgg", "我們以後要結婚", 209), "现代的男女你如何看待",
          Recording("netease", 1388181864, "现代的男女你如何看待", ("茄子蛋",), "我们以后要结婚", 210)),
     Case(("坏的好人", "A-Mei Chang", "偷故事的人", 324), "坏的好人 张惠妹",

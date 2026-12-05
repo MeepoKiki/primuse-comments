@@ -5,7 +5,7 @@ services:
     environment:
       ENABLE_GENERAL_UNBLOCK: "false"
   comments:
-    image: ghcr.io/meepokiki/primuse-comments:1.2.0
+    image: ghcr.io/meepokiki/primuse-comments:1.3.0
     restart: unless-stopped
     environment:
       PRIMUSE_MATCH_INDEX: /var/lib/primuse/matches.db

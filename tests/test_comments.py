@@ -79,6 +79,7 @@ class CommentsRegression(unittest.TestCase):
 
     def setUp(self):
         self.catalog = Catalog()
+        self.enterContext(patch.object(comments, "catalog_page", return_value=[]))
         for resolver in (comments.resolve_candidates, comments.initial_qq_candidates,
                          comments.resolve_qq_candidates, comments.artist_aliases):
             resolver.cache_clear()

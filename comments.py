@@ -543,10 +543,11 @@ def quick_qq_song(title, artist, album, duration):
         song = detail['data']['track_info']
         names = [s['name'] for s in song['singer']]
         cand_album = song['album']['name']
+        edition_title = song.get('title') or song['name']
         if (song['id'] > 0 and song['id'] == int(hint['id']) and song['mid'] == hint['mid']
-                and norm(song['name']) == norm(title) and len(names) == 1 and norm(names[0]) == norm(artist)
+                and norm(edition_title) == norm(title) and len(names) == 1 and norm(names[0]) == norm(artist)
                 and song['interval'] > 0 and abs(song['interval'] - duration) <= 2
-                and version_compatible(title, album, song['name'], cand_album)
+                and version_compatible(title, album, edition_title, cand_album)
                 and quick_album_matches(album, cand_album)):
             return song['id']
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -721,11 +722,20 @@ def format_netease_comment(comment):
     return out
 
 
-# The single has different release titles across regional catalogs.
+# Official alternate titles, scoped to the artist to avoid unrelated namesakes.
 TRACK_TITLE_ALIASES = {
     (norm(artist), norm(title)): '甲乙丙丁 (你我怎么两清)'
     for artist in ('李佳薇', 'Jess Lee')
     for title in ('甲乙丙丁 Strangers', 'Strangers 甲乙丙丁', '甲乙丙丁')
+}
+for credit in ('邓紫棋', 'G.E.M.邓紫棋'):
+    TRACK_TITLE_ALIASES[norm(credit), norm('Against the Wind')] = '一路逆风'
+    TRACK_TITLE_ALIASES[norm(credit), norm('Play On')] = '任天堂'
+
+# The compilation's synced lyrics identify this recording despite its transposed title.
+RELEASE_TITLE_CORRECTIONS = {
+    (norm('周深'), norm('愿得一人心'), norm('深深爱你'), seconds): '愿得一心人'
+    for seconds in (301, 302)
 }
 
 
@@ -759,6 +769,9 @@ def initialize_index(path):
             CREATE TABLE IF NOT EXISTS excluded (
                 track TEXT NOT NULL, source TEXT NOT NULL, song INTEGER NOT NULL,
                 PRIMARY KEY(track,source,song)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS catalog_titles (
+                track TEXT PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL,
+                album TEXT NOT NULL) WITHOUT ROWID;
         """)
 
 
@@ -775,10 +788,152 @@ def track_key(track):
     return json.dumps(track, ensure_ascii=False, separators=(',', ':'))
 
 
+_OST_SUFFIX = re.compile(r'[\(\[][^()\[\]]*《[^》]+》[^()\[\]]*(?:曲|歌)[)\]]', re.I)
+_EN_OST = re.compile(r'\((?:interlude song from motion picture|(?:original )?tv series|original soundtrack)\s+[^()]+\)', re.I)
+_FEATURE = re.compile(r'[\(\[]\s*(?:feat\.?|ft\.?)\s+(.+)[)\]]\s*$', re.I)
+
+
+def recording_credit(title, artists):
+    title = _EN_OST.sub(' ', _OST_SUFFIX.sub(' ', simplified(title))).strip()
+    guest = _FEATURE.search(title)
+    credits = [simplified(a) for a in artists]
+    if guest:
+        credits.append(guest[1])
+        title = title[:guest.start()].strip()
+    title = re.sub(r'\((?:伴奏(?:版)?|纯音乐|instrumental|inst\.?)\)', ' (Instrumental)', title, flags=re.I)
+    title = re.sub(r'\s*\(single\)$', '', title, flags=re.I)
+    names = {norm(n) for credit in credits for n in re.split(r'\s*(?:[•、,，;；]|\s[&/]\s)\s*', credit) if norm(n)}
+    return title, names
+
+
+def catalog_page(endpoint, params):
+    url = 'https://itunes.apple.com/' + endpoint + '?' + urlencode(params)
+    with urlopen(url, timeout=2) as response:
+        return json.load(response)['results']
+
+
+@positive_lru_cache(maxsize=512)
+def regional_names(title, artist, album, duration):
+    """Accept localized names only across identical store track and artist IDs."""
+    try:
+        base, _ = recording_credit(title, [artist])
+        found = catalog_page('search', dict(term=base+' '+artist, country='us', entity='song', limit=8))
+        matches = {r['trackId']:r for r in found if r.get('kind')=='song'
+                   and norm(r['trackName']) == norm(title) and norm(r['artistName']) == norm(artist)
+                   and album_matches(album, r['collectionName'])
+                   and abs(r['trackTimeMillis']/1000-duration)<=2}
+        if len(matches)!=1:
+            return (), False
+        row = next(iter(matches.values()))
+        translated = catalog_page('lookup', dict(id=row['trackId'], country='tw', lang='zh_tw'))
+        result = tuple((v['trackName'],v['artistName'],v['collectionName'],duration) for v in translated
+                       if v.get('trackId')==row['trackId'] and v.get('artistId')==row.get('artistId')
+                       and row.get('artistId') and abs(v['trackTimeMillis']-row['trackTimeMillis'])<=1000
+                       and (v['trackName'],v['artistName'],v['collectionName'])!=(title,artist,album))
+        return result, bool(result)
+    except (OSError, ValueError, KeyError, TypeError):
+        return (), False
+
+
+def recording_agrees(track, title, credits, album, seconds):
+    t, a, b, d = track
+    base, people = recording_credit(t, [a])
+    candidate, singers = recording_credit(title, credits)
+    specific_release = LIVE_TAG.search(simplified(t+' '+b)) or re.search(r'\bremix\b|混音', base, re.I)
+    return (bool(people) and people == singers and norm(base) == norm(candidate)
+            and seconds > 0 and abs(seconds-d)<=2.5
+            and version_compatible(base,b,candidate,album)
+            and (not specific_release or base_edition_album_matches(b,album)))
+
+
+@positive_lru_cache(maxsize=512)
+def regional_qq_candidate(title, artist, album, duration):
+    track = title, artist, album, duration
+    base, _ = recording_credit(title, [artist])
+    try:
+        data = qq_request('https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg',
+                          {'key':base+' '+artist,'format':'json','platform':'yqq.json'}, timeout=2)
+        hints = [h for h in data['data']['song']['itemlist']
+                 if norm(recording_credit(h['name'],[])[0]) == norm(base)]
+        if not hints or len(hints)>4:
+            return None, False
+        payload = {'comm':{'ct':24,'cv':0,'format':'json'}}
+        for i,h in enumerate(hints):
+            payload[str(i)] = {'module':'music.pf_song_detail_svr','method':'get_song_detail_yqq',
+                               'param':{'song_mid':h['mid']}}
+        data = qq_request('https://u.y.qq.com/cgi-bin/musicu.fcg',{'data':json.dumps(payload)}, timeout=2)
+        matches = set()
+        for i,h in enumerate(hints):
+            row=data[str(i)]['data']['track_info']
+            if (row['mid']==h['mid'] and row['id']==int(h['id'])
+                    and recording_agrees(track,row.get('title') or row['name'],[a['name'] for a in row['singer']],
+                                         row['album']['name'],row['interval'])):
+                matches.add(row['id'])
+        if len(matches)==1:
+            return matches.pop(), True
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None, False
+
+
+@positive_lru_cache(maxsize=512)
+def regional_candidates(title,artist,album,duration):
+    track = title,artist,album,duration
+    base,_ = recording_credit(title,[artist])
+    query = base+' '+artist
+    ranked = []
+    try:
+        songs = api('cloudsearch', keywords=query, type=1, limit=30)['result'].get('songs', [])
+        for r in songs:
+            al = r.get('al',{}).get('name','')
+            if recording_agrees(track,r['name'],[a['name'] for a in r['ar']],al,r.get('dt',0)/1000):
+                ranked.append((album_matches(album,al),r['id']))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if ranked:
+        best = max(score for score,_ in ranked)
+        ids = {sid for score,sid in ranked if score==best}
+        if len(ids)==1:
+            return (('netease',ids.pop()),), True
+    # The full QQ resolver still runs if these precise checks find no usable candidate.
+    return (), False
+
+
+def regional_comments(track,sort,size,skip):
+    def variants():
+        if INDEX_PATH:
+            row = index_query('SELECT title,artist,album FROM catalog_titles WHERE track=?', (track_key(track),))
+            if row:
+                yield (*row, track[3])
+        base,_ = recording_credit(track[0],[track[1]])
+        if base != simplified(track[0]):
+            yield track
+        yield from regional_names(*track)
+    for alternate in variants():
+        for source,sid in regional_candidates(*alternate):
+            if (source,sid)!=skip:
+                try:
+                    page = netease_comments_page(sid,sort,1,size,'')
+                except (OSError, KeyError, ValueError):
+                    continue
+                if page['comments']:
+                    return page
+        sid = regional_qq_candidate(*alternate)
+        if sid and ('qq',sid)!=skip:
+            try:
+                page=qq_comments(sid,sort,1,size,'')
+            except (OSError, KeyError, ValueError):
+                continue
+            if page['comments']:
+                return page
+
+
 def get_comments(track, sort, page, size, cursor):
     original = track
     title, artist, album, duration = track
-    title = TRACK_TITLE_ALIASES.get((norm(artist), norm(title)), title)
+    artist_title = norm(artist), norm(title)
+    title = RELEASE_TITLE_CORRECTIONS.get((*artist_title, norm(album), duration),
+                                          TRACK_TITLE_ALIASES.get(artist_title, title))
     track = title, artist, album, duration
 
     # Explicit source+songId cursor keeps pagination pinned to the exact page-1 track.
@@ -834,6 +989,26 @@ def get_comments(track, sort, page, size, cursor):
 
 
 def search_comments(track, sort, page, size, cursor, skip=None):
+    try:
+        original = primary_comments(track,sort,page,size,cursor,skip)
+    except (OSError, KeyError) as exc:
+        original = None
+        upstream_error = exc
+    if original is not None and original['comments']:
+        return original
+    if page == 1 and not cursor and all(track) and track[3] > 0:
+        try:
+            localized = regional_comments(track,sort,size,skip)
+            if localized:
+                return localized
+        except (OSError, KeyError, ValueError):
+            pass
+    if original is None:
+        raise upstream_error
+    return original
+
+
+def primary_comments(track, sort, page, size, cursor, skip):
     for song in resolve_candidates(*track):
         if skip == ('netease', song):
             continue
